@@ -181,6 +181,119 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
+/// Unsigned ERM-01 observation. Counter consistency is checked before screening.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteOpsMemoryPressureWireV1 {
+    schema: String,
+    trust: String,
+    admission_authorized: bool,
+    mem_total_kib: u64,
+    mem_available_kib: u64,
+    swap_total_kib: u64,
+    swap_free_kib: u64,
+    commit_limit_kib: u64,
+    committed_as_kib: u64,
+    overcommit_mode: u8,
+    #[serde(deserialize_with = "deserialize_required_option")]
+    strict_commit_headroom_kib: Option<i128>,
+}
+
+/// Advisory results for a strict-commit workload. Every outcome is pre-lease.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StrictMemoryScreenV1 {
+    InsufficientPhysicalMemory,
+    InsufficientCommitHeadroom,
+    StrictLimitUnavailable,
+    RequiresLiveRevalidation,
+}
+
+impl RemoteOpsMemoryPressureWireV1 {
+    /// Screen a nonzero demand (including the caller's reserve) in KiB.
+    /// Swap is never added to physical availability. Host identity, concurrent
+    /// leases, cgroup limits and snapshot freshness require live revalidation.
+    ///
+    /// # Errors
+    /// Rejects unsupported contracts, elevated trust or inconsistent counters.
+    pub fn screen_strict_demand(
+        &self,
+        demand_kib: std::num::NonZeroU64,
+    ) -> Result<StrictMemoryScreenV1, &'static str> {
+        if self.schema != "remoteops.memory-pressure/v1"
+            || self.trust != "unsigned_observation"
+            || self.admission_authorized
+        {
+            return Err("unsupported memory pressure contract");
+        }
+        let margin = match self.overcommit_mode {
+            0 | 1 => None,
+            2 => Some(i128::from(self.commit_limit_kib) - i128::from(self.committed_as_kib)),
+            _ => return Err("unsupported overcommit mode"),
+        };
+        if self.mem_total_kib == 0
+            || self.mem_available_kib > self.mem_total_kib
+            || self.swap_free_kib > self.swap_total_kib
+            || self.strict_commit_headroom_kib != margin
+        {
+            return Err("inconsistent memory pressure counters");
+        }
+        if self.mem_available_kib < demand_kib.get() {
+            return Ok(StrictMemoryScreenV1::InsufficientPhysicalMemory);
+        }
+        Ok(match margin {
+            None => StrictMemoryScreenV1::StrictLimitUnavailable,
+            Some(value) if value < i128::from(demand_kib.get()) => {
+                StrictMemoryScreenV1::InsufficientCommitHeadroom
+            }
+            Some(_) => StrictMemoryScreenV1::RequiresLiveRevalidation,
+        })
+    }
+}
+
+#[cfg(test)]
+mod memory_pressure_tests {
+    use super::{RemoteOpsMemoryPressureWireV1, StrictMemoryScreenV1::*};
+    use std::num::NonZeroU64;
+
+    const SAMPLE: &str = r#"{"schema":"remoteops.memory-pressure/v1","trust":"unsigned_observation","admission_authorized":false,"mem_total_kib":134000000,"mem_available_kib":78450076,"swap_total_kib":137250804,"swap_free_kib":98192748,"commit_limit_kib":201101912,"committed_as_kib":197737424,"overcommit_mode":2,"strict_commit_headroom_kib":3364488}"#;
+
+    fn screen(json: &str, kib: u64) -> Result<super::StrictMemoryScreenV1, &'static str> {
+        serde_json::from_str::<RemoteOpsMemoryPressureWireV1>(json)
+            .map_err(|_| "wire error")?
+            .screen_strict_demand(NonZeroU64::new(kib).unwrap())
+    }
+
+    #[test]
+    fn replays_dell_and_distinguishes_each_limiting_counter() {
+        assert_eq!(screen(SAMPLE, 6_291_456), Ok(InsufficientCommitHeadroom));
+        assert_eq!(screen(SAMPLE, 3_364_488), Ok(RequiresLiveRevalidation));
+        assert_eq!(screen(SAMPLE, 78_450_077), Ok(InsufficientPhysicalMemory));
+        let negative = SAMPLE
+            .replace("197737424", "201101913")
+            .replace("3364488", "-1");
+        assert_eq!(screen(&negative, 1), Ok(InsufficientCommitHeadroom));
+    }
+
+    #[test]
+    fn unknown_margin_never_advances_and_tampering_fails_closed() {
+        let normal = SAMPLE
+            .replace("mode\":2", "mode\":0")
+            .replace("3364488", "null");
+        assert_eq!(screen(&normal, 1), Ok(StrictLimitUnavailable));
+        for invalid in [
+            SAMPLE.replace("3364488", "3364489"),
+            SAMPLE.replace("false", "true"),
+            SAMPLE.replace("unsigned_observation", "signed"),
+            SAMPLE.replace("pressure/v1", "pressure/v2"),
+            SAMPLE.replace("mode\":2", "mode\":3"),
+            SAMPLE.replace("98192748", "137250805"),
+            SAMPLE.replace(",\"strict_commit_headroom_kib\":3364488", ""),
+        ] {
+            assert!(screen(&invalid, 1).is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
