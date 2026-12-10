@@ -41,10 +41,11 @@ impl Observer for NoObservations {
 }
 
 fn apply_runtime() -> Runtime {
-    let mut config = RuntimeConfig::default();
-    config.mode = RuntimeMode::Apply;
-    config.dry_run = false;
-    Runtime::new(config)
+    Runtime::new(RuntimeConfig {
+        mode: RuntimeMode::Apply,
+        dry_run: false,
+        ..RuntimeConfig::default()
+    })
 }
 
 /// Delegating actuator that lets the test inject behavior at chosen phases.
