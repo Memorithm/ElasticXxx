@@ -64,7 +64,10 @@ impl RamBudget {
         initial: u64,
         max_step: Option<u64>,
     ) -> Result<Self, AdapterError> {
-        if min == 0 || min > max || max > host_total {
+        // `max` must also be addressable on this platform: every committed
+        // size is materialized as a `Vec<u8>` length, so a bound above
+        // `usize::MAX` could otherwise be silently truncated on 32-bit targets.
+        if min == 0 || min > max || max > host_total || usize::try_from(max).is_err() {
             return Err(AdapterError::InvalidBounds { min, max });
         }
         if initial < min || initial > max {
@@ -84,7 +87,8 @@ impl RamBudget {
             bounds: (min, max),
             max_step,
             host_total,
-            buffer: vec![0_u8; usize::try_from(initial).unwrap_or(usize::MAX)],
+            // Lossless: `initial <= max` and `max` fits `usize` (checked above).
+            buffer: vec![0_u8; initial as usize],
             in_use: 0,
         })
     }
@@ -258,6 +262,8 @@ impl RamBudget {
     pub fn apply(&mut self, target: u64) -> Result<(u64, u64), AdapterError> {
         let target = self.validate_resize(target)?;
         let from = self.committed();
+        // Lossless: `validate_resize` bounds `target` by `max`, which `new`
+        // proved to fit `usize`.
         self.buffer.resize(target as usize, 0);
         Ok((from, self.committed()))
     }

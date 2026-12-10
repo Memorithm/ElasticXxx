@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use elastic_adapters::{AdapterError, ConcurrencyPermits, RamBudget};
-use elastic_core::resource::ObservationSignalId;
+use elastic_core::resource::{InvariantKind, ObservationSignalId};
 use elastic_eir::{EirResource, PlanningContext};
 
+use crate::plan::validate_with_checks;
 use crate::{
     Actuation, CommitRecord, ConcurrencyPermitsObserver, InvariantCheck, Observation,
     ObservationSource, Observer, Plan, RamBudgetObserver, RollbackRecord, RuntimeError,
@@ -50,25 +51,92 @@ fn candidate_target(plan: &Plan) -> Result<u64, RuntimeError> {
         .ok_or_else(|| RuntimeError::validation("candidate does not contain a target magnitude"))
 }
 
-fn successful_checks(plan: &Plan) -> Vec<InvariantCheck> {
-    plan.resource
-        .invariants()
+/// Bind a plan to the exact declaration this adapter enforces.
+///
+/// Logical names are not identities: a foreign declaration that reuses the
+/// adapter's name but differs in invariants, dimensions or transitions must
+/// never be validated against this adapter.
+fn require_own_declaration(
+    plan: &Plan,
+    own: &EirResource,
+    component: &str,
+) -> Result<(), RuntimeError> {
+    if plan.resource.identity() != own.identity() {
+        return Err(RuntimeError::validation(format!(
+            "{component} actuator received a plan for a different resource"
+        )));
+    }
+    if plan.resource.fingerprint() != own.fingerprint() {
+        return Err(RuntimeError::validation(format!(
+            "{component} actuator received a plan whose declaration differs structurally \
+             from the adapter's own declaration (same name, different fingerprint)"
+        )));
+    }
+    Ok(())
+}
+
+/// Report one check per invariant of the adapter's own declaration.
+///
+/// Only invariant kinds listed in `enforced` are reported as holding, with
+/// the adapter-specific reason. Any other declared invariant is reported as
+/// failing: no adapter code checks it, so it must never be rubber-stamped.
+/// Callers must only invoke this after the enforcing checks have passed.
+fn adapter_invariant_checks(
+    own: &EirResource,
+    enforced: &[(InvariantKind, &str)],
+) -> Vec<InvariantCheck> {
+    own.invariants()
         .iter()
-        .cloned()
-        .map(|invariant| {
-            InvariantCheck::new(
-                invariant,
-                true,
-                Some("adapter action-time precondition passed".into()),
-            )
-        })
+        .map(
+            |invariant| match enforced.iter().find(|(kind, _)| kind == invariant.kind()) {
+                Some((_, detail)) => {
+                    InvariantCheck::new(invariant.clone(), true, Some((*detail).to_owned()))
+                }
+                None => InvariantCheck::new(
+                    invariant.clone(),
+                    false,
+                    Some("no adapter check enforces this invariant kind".to_owned()),
+                ),
+            },
+        )
         .collect()
+}
+
+/// Recompute validation from the adapter's own checks instead of trusting the
+/// caller-supplied `validated` flag, which is a public field.
+fn revalidate<A: TransactionalActuator + ?Sized>(
+    actuator: &A,
+    plan: &ValidatedPlan,
+    component: &str,
+) -> Result<(), RuntimeError> {
+    if !plan.validated {
+        return Err(RuntimeError::validation(format!(
+            "{component} actuation requires a validated plan"
+        )));
+    }
+    let checks = actuator.validate(&plan.plan)?;
+    if !validate_with_checks(plan.plan.clone(), checks).validated {
+        return Err(RuntimeError::validation(format!(
+            "{component} adapter could not re-establish the invariant checks claimed by the plan"
+        )));
+    }
+    Ok(())
+}
+
+fn pending_error(component: &str, previous: u64, target: u64, applied: bool) -> RuntimeError {
+    RuntimeError::actuation(format!(
+        "{component} adapter already has an unresolved transaction \
+         (previous={previous}, target={target}, applied={applied}); \
+         call recover_pending() to restore or release it"
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreparedRam {
     previous: u64,
     target: u64,
+    /// Whether the physical resize may have been applied.
+    applied: bool,
 }
 
 #[derive(Debug)]
@@ -145,6 +213,48 @@ impl TransactionalRam {
             .map_err(|error| RuntimeError::validation(error.to_string()))
     }
 
+    /// Resolve a transaction left pending by a failed rollback or an
+    /// interrupted cycle.
+    ///
+    /// A preparation that never reached physical actuation is released. An
+    /// applied-but-uncommitted resize is restored to its pre-transaction
+    /// commitment, re-validated like any other resize (so it still refuses to
+    /// destroy in-use bytes). Returns `Ok(None)` when nothing is pending.
+    ///
+    /// # Errors
+    ///
+    /// Returns a rollback error, and keeps the transaction pending, when the
+    /// previous commitment still cannot be restored.
+    pub fn recover_pending(&self) -> Result<Option<RollbackRecord>, RuntimeError> {
+        let mut state = self.lock()?;
+        let Some(prepared) = state.prepared else {
+            return Ok(None);
+        };
+        if !prepared.applied {
+            state.prepared = None;
+            return Ok(Some(RollbackRecord::new(
+                "transactional-ram",
+                "released prepared RAM transaction that was never applied",
+                true,
+            )));
+        }
+        if state.resource.committed() != prepared.previous {
+            state
+                .resource
+                .apply(prepared.previous)
+                .map_err(|error| RuntimeError::rollback(error.to_string()))?;
+        }
+        let restored = state.resource.committed() == prepared.previous;
+        if restored {
+            state.prepared = None;
+        }
+        Ok(Some(RollbackRecord::new(
+            "transactional-ram",
+            format!("recovered pending RAM transaction to {}", prepared.previous),
+            restored,
+        )))
+    }
+
     /// Release protected bytes.
     ///
     /// # Errors
@@ -176,29 +286,30 @@ impl TransactionalActuator for TransactionalRam {
     fn validate(&self, plan: &Plan) -> Result<Vec<InvariantCheck>, RuntimeError> {
         let target = candidate_target(plan)?;
         let state = self.lock()?;
-        if plan.resource.identity() != state.resource.ir().identity() {
-            return Err(RuntimeError::validation(
-                "RAM actuator received a plan for a different resource",
-            ));
-        }
+        require_own_declaration(plan, state.resource.ir(), "RAM")?;
         state
             .resource
             .validate_resize(target)
             .map_err(|error| RuntimeError::validation(error.to_string()))?;
-        Ok(successful_checks(plan))
+        Ok(adapter_invariant_checks(
+            state.resource.ir(),
+            &[(
+                InvariantKind::PreserveContents,
+                "target is not below recorded in-use bytes",
+            )],
+        ))
     }
 
     fn prepare(&mut self, plan: &ValidatedPlan) -> Result<Actuation, RuntimeError> {
-        if !plan.validated {
-            return Err(RuntimeError::validation(
-                "RAM actuation requires a validated plan",
-            ));
-        }
+        revalidate(self, plan, "RAM")?;
         let target = candidate_target(&plan.plan)?;
         let mut state = self.lock()?;
-        if state.prepared.is_some() {
-            return Err(RuntimeError::actuation(
-                "RAM adapter already has a prepared transaction",
+        if let Some(pending) = state.prepared {
+            return Err(pending_error(
+                "RAM",
+                pending.previous,
+                pending.target,
+                pending.applied,
             ));
         }
         state
@@ -208,6 +319,7 @@ impl TransactionalActuator for TransactionalRam {
         state.prepared = Some(PreparedRam {
             previous: state.resource.committed(),
             target,
+            applied: false,
         });
         Ok(Actuation::new(plan.clone(), Some(target), self.name()))
     }
@@ -226,11 +338,18 @@ impl TransactionalActuator for TransactionalRam {
                 prepared.target
             )));
         }
-        state
+        let result = state
             .resource
             .apply(target)
-            .map_err(|error| RuntimeError::actuation(error.to_string()))?;
-        Ok(())
+            .map_err(|error| RuntimeError::actuation(error.to_string()));
+        // `apply` re-validates before resizing, so an error means nothing
+        // changed; record the effect only once it really happened.
+        if result.is_ok() {
+            if let Some(prepared) = state.prepared.as_mut() {
+                prepared.applied = true;
+            }
+        }
+        result.map(|_| ())
     }
 
     fn verify(&self, actuation: &Actuation) -> Result<VerificationResult, RuntimeError> {
@@ -315,12 +434,34 @@ impl TransactionalActuator for TransactionalRam {
             restored,
         ))
     }
+
+    fn abort_prepared(&mut self, actuation: &Actuation, reason: &str) -> Result<(), RuntimeError> {
+        let mut state = self.lock()?;
+        let Some(prepared) = state.prepared else {
+            return Ok(());
+        };
+        if actuation.target != Some(prepared.target) {
+            return Err(RuntimeError::actuation(format!(
+                "RAM abort target {:?} does not match prepared target {} ({reason})",
+                actuation.target, prepared.target
+            )));
+        }
+        if prepared.applied {
+            return Err(RuntimeError::actuation(format!(
+                "RAM transaction was already applied and must be rolled back, not aborted ({reason})"
+            )));
+        }
+        state.prepared = None;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreparedConcurrency {
     previous: usize,
     target: usize,
+    /// Whether the physical width change may have been applied.
+    applied: bool,
 }
 
 #[derive(Debug)]
@@ -388,6 +529,47 @@ impl TransactionalConcurrency {
             .map_err(|error| RuntimeError::validation(error.to_string()))
     }
 
+    /// Resolve a transaction left pending by a failed rollback or an
+    /// interrupted cycle. See [`TransactionalRam::recover_pending`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a rollback error, and keeps the transaction pending, when the
+    /// previous width still cannot be restored (for example because more
+    /// permits are active than it allows).
+    pub fn recover_pending(&self) -> Result<Option<RollbackRecord>, RuntimeError> {
+        let mut state = self.lock()?;
+        let Some(prepared) = state.prepared else {
+            return Ok(None);
+        };
+        if !prepared.applied {
+            state.prepared = None;
+            return Ok(Some(RollbackRecord::new(
+                "transactional-concurrency",
+                "released prepared concurrency transaction that was never applied",
+                true,
+            )));
+        }
+        if state.resource.width() != prepared.previous {
+            state
+                .resource
+                .apply(prepared.previous)
+                .map_err(|error| RuntimeError::rollback(error.to_string()))?;
+        }
+        let restored = state.resource.width() == prepared.previous;
+        if restored {
+            state.prepared = None;
+        }
+        Ok(Some(RollbackRecord::new(
+            "transactional-concurrency",
+            format!(
+                "recovered pending concurrency transaction to {}",
+                prepared.previous
+            ),
+            restored,
+        )))
+    }
+
     /// Release one active permit.
     ///
     /// # Errors
@@ -419,30 +601,31 @@ impl TransactionalActuator for TransactionalConcurrency {
         let target = usize::try_from(candidate_target(plan)?)
             .map_err(|_| RuntimeError::validation("concurrency target does not fit usize"))?;
         let state = self.lock()?;
-        if plan.resource.identity() != state.resource.ir().identity() {
-            return Err(RuntimeError::validation(
-                "concurrency actuator received a plan for a different resource",
-            ));
-        }
+        require_own_declaration(plan, state.resource.ir(), "concurrency")?;
         state
             .resource
             .validate_resize(target)
             .map_err(|error| RuntimeError::validation(error.to_string()))?;
-        Ok(successful_checks(plan))
+        Ok(adapter_invariant_checks(
+            state.resource.ir(),
+            &[(
+                InvariantKind::PreserveIdentity,
+                "same permit pool is resized in place and no active holder is stranded",
+            )],
+        ))
     }
 
     fn prepare(&mut self, plan: &ValidatedPlan) -> Result<Actuation, RuntimeError> {
-        if !plan.validated {
-            return Err(RuntimeError::validation(
-                "concurrency actuation requires a validated plan",
-            ));
-        }
+        revalidate(self, plan, "concurrency")?;
         let target = usize::try_from(candidate_target(&plan.plan)?)
             .map_err(|_| RuntimeError::validation("concurrency target does not fit usize"))?;
         let mut state = self.lock()?;
-        if state.prepared.is_some() {
-            return Err(RuntimeError::actuation(
-                "concurrency adapter already has a prepared transaction",
+        if let Some(pending) = state.prepared {
+            return Err(pending_error(
+                "concurrency",
+                pending.previous as u64,
+                pending.target as u64,
+                pending.applied,
             ));
         }
         state
@@ -452,6 +635,7 @@ impl TransactionalActuator for TransactionalConcurrency {
         state.prepared = Some(PreparedConcurrency {
             previous: state.resource.width(),
             target,
+            applied: false,
         });
         Ok(Actuation::new(
             plan.clone(),
@@ -477,11 +661,16 @@ impl TransactionalActuator for TransactionalConcurrency {
                 prepared.target
             )));
         }
-        state
+        let result = state
             .resource
             .apply(target)
-            .map_err(|error| RuntimeError::actuation(error.to_string()))?;
-        Ok(())
+            .map_err(|error| RuntimeError::actuation(error.to_string()));
+        if result.is_ok() {
+            if let Some(prepared) = state.prepared.as_mut() {
+                prepared.applied = true;
+            }
+        }
+        result.map(|_| ())
     }
 
     fn verify(&self, actuation: &Actuation) -> Result<VerificationResult, RuntimeError> {
@@ -573,6 +762,26 @@ impl TransactionalActuator for TransactionalConcurrency {
             format!("restored concurrency width to {}", prepared.previous),
             restored,
         ))
+    }
+
+    fn abort_prepared(&mut self, actuation: &Actuation, reason: &str) -> Result<(), RuntimeError> {
+        let mut state = self.lock()?;
+        let Some(prepared) = state.prepared else {
+            return Ok(());
+        };
+        if actuation.target != Some(prepared.target as u64) {
+            return Err(RuntimeError::actuation(format!(
+                "concurrency abort target {:?} does not match prepared target {} ({reason})",
+                actuation.target, prepared.target
+            )));
+        }
+        if prepared.applied {
+            return Err(RuntimeError::actuation(format!(
+                "concurrency transaction was already applied and must be rolled back, not aborted ({reason})"
+            )));
+        }
+        state.prepared = None;
+        Ok(())
     }
 }
 

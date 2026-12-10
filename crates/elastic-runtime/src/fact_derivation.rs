@@ -176,7 +176,8 @@ impl ThresholdComparison {
 
 /// Threshold predicate whose numeric value comes from the existing
 /// [`PlanningContext`] and whose validity/freshness is proven by the matching
-/// observation record.
+/// observation record. The context value must be bit-identical to that
+/// observation's value; any disagreement evaluates to `Unknown`.
 #[derive(Clone, Debug)]
 pub struct ObservationThresholdPredicate {
     key: PredicateKey,
@@ -233,6 +234,12 @@ impl PredicateEvaluator for ObservationThresholdPredicate {
             return TruthValue::Unknown;
         };
         if !value.is_finite() {
+            return TruthValue::Unknown;
+        }
+        // The freshness/validity proof above only covers the planning value if
+        // both describe the same reading; a context that disagrees with its
+        // own evidence is not proof of anything.
+        if value.to_bits() != observation.value().to_bits() {
             return TruthValue::Unknown;
         }
         self.comparison.evaluate(value, self.threshold)

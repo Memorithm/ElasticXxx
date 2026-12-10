@@ -4,6 +4,15 @@ This changelog records the public release line of ElasticXxx. It does not by its
 
 ## Unreleased — crates.io packaging readiness (publication still unauthorized)
 
+### Transactional integrity (audit fixes)
+
+- `TransactionalActuator::abort_prepared` (default no-op): `Runtime::cycle` now releases a prepared transaction it refuses after `prepare`, instead of leaving the adapter blocked.
+- `TransactionalRam` / `TransactionalConcurrency`: plans are bound to the adapter's own declaration by structural fingerprint (not only by logical name); invariant checks are reported per invariant of the adapter's own declaration, and an unenforced invariant kind is reported as failing; `prepare` re-establishes validation instead of trusting `ValidatedPlan::validated`; a transaction whose rollback failed stays pending and is resolved with the new `recover_pending()` (also on `ConfiguredResource`).
+- `Runtime::cycle` withholds non-finite or evidence-contradicted planning values (`control_loop::reconcile_planning_context`, `collect_reconciled_observations`) and reports each as an event.
+- `ObservationThresholdPredicate` returns `Unknown` when the planning value differs from the observation that proves its freshness.
+- `RamBudget::new` rejects a `max` that does not fit `usize`, removing a silent truncation on 32-bit targets.
+- README documents which layer implements each control-loop step and the current limits (attested invariant checks, unused objectives in runtime planners, in-process-only actuators).
+
 ### Packaging
 
 - Facade crate README at `crates/elastic/README.md` for the `memorithm-elastic` package.

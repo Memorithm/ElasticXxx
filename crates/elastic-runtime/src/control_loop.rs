@@ -4,15 +4,92 @@ use crate::error::RuntimeError;
 use crate::forecast::{CurrentStateForecaster, Forecast, Forecaster};
 use crate::observation::{ObservationSnapshot, Observer};
 use crate::plan::{plan_with_context, Plan};
+use elastic_core::resource::ObservationSignalId;
 use elastic_eir::{EirResource, PlanningContext, TransitionPlanner};
 use std::time::Instant;
 
 /// Collect one observation snapshot and its exact planner-facing context.
+///
+/// The context is reconciled with the snapshot (see
+/// [`reconcile_planning_context`]); the list of discarded entries is dropped.
+/// Use [`collect_reconciled_observations`] to audit what was discarded.
 #[must_use]
 pub fn collect_observations<O: Observer>(observer: &O) -> (PlanningContext, ObservationSnapshot) {
+    let (context, snapshot, _discarded) = collect_reconciled_observations(observer);
+    (context, snapshot)
+}
+
+/// One planner-facing context entry removed during reconciliation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscardedContextEntry {
+    /// The signal whose value was withheld from the planner.
+    pub signal: ObservationSignalId,
+    /// The value the observer supplied.
+    pub value: f64,
+    /// Why the value was withheld.
+    pub reason: &'static str,
+}
+
+/// Collect one observation snapshot and a planner-facing context reconciled
+/// with it, plus every context entry that was withheld from the planner.
+#[must_use]
+pub fn collect_reconciled_observations<O: Observer>(
+    observer: &O,
+) -> (
+    PlanningContext,
+    ObservationSnapshot,
+    Vec<DiscardedContextEntry>,
+) {
     let (context, observations) = observer.observe();
     let snapshot = ObservationSnapshot::new(Instant::now(), observations);
-    (context, snapshot)
+    let (context, discarded) = reconcile_planning_context(context, &snapshot);
+    (context, snapshot, discarded)
+}
+
+/// Withhold planner-facing values that the observation evidence contradicts.
+///
+/// [`Observer::observe`] returns the planning context and the observations as
+/// two independent values. This function enforces the documented contract
+/// that unsupported telemetry never reaches a planner:
+///
+/// - non-finite values (`NaN`, `±∞`) are always withheld;
+/// - a value is withheld when the snapshot carries observations for the same
+///   signal but none of them is valid with a finite value.
+///
+/// Context entries for signals that have no observation at all are kept:
+/// some observers expose derived planner inputs without a raw reading.
+#[must_use]
+pub fn reconcile_planning_context(
+    context: PlanningContext,
+    snapshot: &ObservationSnapshot,
+) -> (PlanningContext, Vec<DiscardedContextEntry>) {
+    let mut kept = PlanningContext::new();
+    let mut discarded = Vec::new();
+    for (signal, value) in context.iter() {
+        let reason = if !value.is_finite() {
+            Some("non-finite planning value")
+        } else {
+            let mut matching = snapshot
+                .observations
+                .iter()
+                .filter(|observation| observation.signal() == signal)
+                .peekable();
+            let observed = matching.peek().is_some();
+            let has_valid = matching
+                .any(|observation| observation.is_valid() && observation.value().is_finite());
+            (observed && !has_valid)
+                .then_some("signal has only invalid or unsupported observations")
+        };
+        match reason {
+            Some(reason) => discarded.push(DiscardedContextEntry {
+                signal: signal.clone(),
+                value,
+                reason,
+            }),
+            None => kept = kept.observe(signal.clone(), value),
+        }
+    }
+    (kept, discarded)
 }
 
 /// Observe, forecast, and run one deterministic planning step.

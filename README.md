@@ -1,6 +1,6 @@
 # ElasticXxx
 
-**ElasticXxx** is a typed Rust programming model and runtime for **adaptive computational resources**: applications declare invariants, elastic dimensions, and objectives; the runtime runs a fail-closed control loop (`OBSERVE → FORECAST → PLAN → VALIDATE → ACT → VERIFY → COMMIT / ROLLBACK`).
+**ElasticXxx** is a typed Rust programming model and runtime for **adaptive computational resources**: applications declare invariants, elastic dimensions, and objectives; the runtime runs a fail-closed control loop (`OBSERVE → FORECAST → PLAN → VALIDATE → ACT → VERIFY → COMMIT / ROLLBACK`; see [current guarantees](#what-the-code-currently-guarantees-and-what-it-does-not) for which layer implements each step).
 
 The supported public Rust boundary is the [`elastic`](crates/elastic) facade (registry package name `memorithm-elastic`). Prefer that crate over implementation packages.
 
@@ -33,6 +33,38 @@ VERIFY
    ↓
 COMMIT / ROLLBACK
 ```
+
+### What the code currently guarantees (and what it does not)
+
+- `Runtime::cycle` runs `OBSERVE → PLAN → VALIDATE → ACT → VERIFY →
+  COMMIT / ROLLBACK`. The `FORECAST` step is added by
+  `forecast_runtime::ForecastRuntime` / `ForecastController`, which wrap
+  `Runtime`; a plain `Runtime::cycle` plans on current observations only.
+- Before planning, the runtime withholds context values that are non-finite or
+  contradicted by the observation evidence (a signal that only has invalid
+  observations). Each withheld value is reported as a runtime event.
+- Invariant validation is delegated to the trusted `TransactionalActuator`.
+  The runtime only enforces that every applicable invariant has at least one
+  check and that all checks succeed. `InvariantCheck::holds` and
+  `RollbackRecord::invariants_restored` are adapter attestations, not proofs.
+- The reference adapters (`TransactionalRam`, `TransactionalConcurrency`)
+  bind plans to their own declaration by structural fingerprint, report one
+  check per declared invariant (an invariant kind they do not enforce is
+  reported as failing), and re-establish validation in `prepare` instead of
+  trusting the public `ValidatedPlan::validated` flag.
+- A transaction whose rollback failed stays pending; the adapter refuses new
+  preparations until `recover_pending()` restores or releases it. A
+  preparation the runtime refuses is released through
+  `TransactionalActuator::abort_prepared`.
+- Declared objectives (`optimize(...)`) are carried through the EIR but no
+  runtime planner weighs them yet; `FirstGroundedPlanner`, `ThresholdPlanner`
+  and `HeadroomPlanner` ignore them. Objective ordering is used by the
+  kernel-realization planner (`elastic-kernel`) only.
+- The only physical actuators are in-process: a `Vec<u8>` RAM commitment and a
+  concurrency-permit counter. Thermal/energy, batch/device and model-execution
+  transactions define backend contracts that this repository implements only
+  with test doubles; Linux observers are read-only. Composite atomic recovery
+  (`CompositeTransactionBackend`) likewise has no production backend here.
 
 ## Provisional model
 

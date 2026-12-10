@@ -44,4 +44,20 @@ pub trait TransactionalActuator {
         actuation: &Actuation,
         verification: &VerificationResult,
     ) -> Result<RollbackRecord, RuntimeError>;
+
+    /// Release a prepared-but-never-actuated transaction.
+    ///
+    /// The runtime calls this when it refuses an actuation returned by
+    /// [`TransactionalActuator::prepare`] (plan, identity or target mismatch)
+    /// before any physical effect was attempted. Implementations that keep
+    /// per-transaction state must clear it here, otherwise a refused
+    /// preparation can block every later cycle. Implementations must refuse
+    /// to abort a transaction whose physical effect may already have been
+    /// applied; such a transaction requires [`TransactionalActuator::rollback`].
+    ///
+    /// The default implementation is a no-op for stateless actuators.
+    fn abort_prepared(&mut self, actuation: &Actuation, reason: &str) -> Result<(), RuntimeError> {
+        let _ = (actuation, reason);
+        Ok(())
+    }
 }

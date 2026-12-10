@@ -160,17 +160,6 @@ impl fmt::Display for PlanOutcome {
     }
 }
 
-/// A planner proposing at most one transition for a validated EIR resource.
-///
-/// Implementations must uphold two contracts:
-///
-/// 1. candidates come from `resource`'s own admitted transitions and are
-///    capability-grounded (verifiable via
-///    [`PlanOutcome::declares_valid_candidate`]);
-/// 2. the same inputs produce the same output (determinism).
-///
-/// Planning never executes anything and never bypasses validation; execution
-/// remains gated by the resource adapter's trusted boundary.
 /// Observations available to a planning decision.
 ///
 /// Keys are typed observation signals; values are unit-ful numbers whose
@@ -190,6 +179,10 @@ impl PlanningContext {
     }
 
     /// Record one observation.
+    ///
+    /// Values are stored as given, including non-finite ones; the runtime
+    /// withholds non-finite or evidence-contradicted values before planning
+    /// (`elastic-runtime::control_loop::reconcile_planning_context`).
     #[must_use]
     pub fn observe(mut self, signal: ObservationSignalId, value: f64) -> Self {
         self.observations.insert(signal, value);
@@ -210,6 +203,17 @@ impl PlanningContext {
     }
 }
 
+/// A planner proposing at most one transition for a validated EIR resource.
+///
+/// Implementations must uphold two contracts:
+///
+/// 1. candidates come from `resource`'s own admitted transitions and are
+///    capability-grounded (verifiable via
+///    [`PlanOutcome::declares_valid_candidate`]);
+/// 2. the same inputs produce the same output (determinism).
+///
+/// Planning never executes anything and never bypasses validation; execution
+/// remains gated by the resource adapter's trusted boundary.
 pub trait TransitionPlanner {
     /// Propose at most one transition for `resource`.
     ///

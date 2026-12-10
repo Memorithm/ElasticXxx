@@ -7,7 +7,7 @@ use crate::cancellation::CancellationToken;
 use crate::clock::{RuntimeClock, SystemClock};
 use crate::commit::{CommitRecord, RollbackRecord};
 use crate::config::{Cadence, RuntimeConfig, RuntimeMode};
-use crate::control_loop::collect_observations;
+use crate::control_loop::collect_reconciled_observations;
 use crate::error::RuntimeError;
 use crate::events::{NoopEventSink, RuntimeEvent, RuntimeEventKind, RuntimeEventSink};
 use crate::observation::{ObservationSnapshot, Observer};
@@ -71,13 +71,24 @@ impl Runtime {
             "cycle started",
         );
 
-        let (context, snapshot) = collect_observations(observer);
+        let (context, snapshot, discarded) = collect_reconciled_observations(observer);
         record_event(
             &mut events,
             sink,
             RuntimeEventKind::ObservationCollected,
             format!("collected {} observations", snapshot.len()),
         );
+        for entry in &discarded {
+            record_event(
+                &mut events,
+                sink,
+                RuntimeEventKind::ObservationCollected,
+                format!(
+                    "withheld planning value {}={} from planner: {}",
+                    entry.signal, entry.value, entry.reason
+                ),
+            );
+        }
 
         if matches!(&self.config.mode, RuntimeMode::ObserveOnly) {
             record_event(
@@ -211,32 +222,15 @@ impl Runtime {
         }
 
         let actuation = actuator.prepare(&validated)?;
-        if actuation.plan != validated {
-            return Err(RuntimeError::validation(
-                "trusted actuator prepared an actuation for a different validated plan",
-            ));
-        }
-        if actuation.adapter_name != actuator.name() {
-            return Err(RuntimeError::validation(format!(
-                "trusted actuator identity mismatch: prepared by {:?}, active adapter is {:?}",
-                actuation.adapter_name,
-                actuator.name(),
-            )));
-        }
-        let expected_target = validated
-            .plan
-            .candidate()
-            .and_then(|candidate| candidate.magnitude());
-        if actuation.target != expected_target {
-            return Err(RuntimeError::validation(format!(
-                "trusted actuator target mismatch: prepared target {:?}, validated candidate target {:?}",
-                actuation.target, expected_target,
-            )));
-        }
-        if !actuation.is_valid() {
-            return Err(RuntimeError::validation(
-                "trusted actuator prepared an invalid actuation",
-            ));
+        if let Some(refusal) = prepared_actuation_refusal(&actuation, &validated, actuator.name()) {
+            // No physical effect was attempted yet: release the adapter's
+            // prepared state so a refused preparation cannot wedge later cycles.
+            return Err(match actuator.abort_prepared(&actuation, &refusal) {
+                Ok(()) => RuntimeError::validation(refusal),
+                Err(abort_error) => RuntimeError::validation(format!(
+                    "{refusal}; aborting the prepared transaction also failed ({abort_error})"
+                )),
+            });
         }
         record_event(
             &mut events,
@@ -584,6 +578,39 @@ fn record_event<S: RuntimeEventSink>(
     let event = RuntimeEvent::new(kind, details);
     sink.emit(&event);
     events.push(event);
+}
+
+/// Why the runtime must refuse an actuation returned by `prepare`, if at all.
+fn prepared_actuation_refusal(
+    actuation: &Actuation,
+    validated: &ValidatedPlan,
+    adapter_name: &str,
+) -> Option<String> {
+    if actuation.plan != *validated {
+        return Some(
+            "trusted actuator prepared an actuation for a different validated plan".to_owned(),
+        );
+    }
+    if actuation.adapter_name != adapter_name {
+        return Some(format!(
+            "trusted actuator identity mismatch: prepared by {:?}, active adapter is {:?}",
+            actuation.adapter_name, adapter_name,
+        ));
+    }
+    let expected_target = validated
+        .plan
+        .candidate()
+        .and_then(|candidate| candidate.magnitude());
+    if actuation.target != expected_target {
+        return Some(format!(
+            "trusted actuator target mismatch: prepared target {:?}, validated candidate target {:?}",
+            actuation.target, expected_target,
+        ));
+    }
+    if !actuation.is_valid() {
+        return Some("trusted actuator prepared an invalid actuation".to_owned());
+    }
+    None
 }
 
 fn require_restored_rollback(
