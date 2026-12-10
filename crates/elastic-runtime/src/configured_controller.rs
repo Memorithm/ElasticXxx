@@ -215,6 +215,28 @@ impl TransactionalActuator for ConfiguredResource {
             Self::Concurrency(resource) => resource.rollback(actuation, verification),
         }
     }
+
+    fn abort_prepared(&mut self, actuation: &Actuation, reason: &str) -> Result<(), RuntimeError> {
+        match self {
+            Self::Ram(resource) => resource.abort_prepared(actuation, reason),
+            Self::Concurrency(resource) => resource.abort_prepared(actuation, reason),
+        }
+    }
+}
+
+impl ConfiguredResource {
+    /// Resolve a transaction left pending by a failed rollback; see
+    /// [`TransactionalRam::recover_pending`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates the adapter's recovery error.
+    pub fn recover_pending(&self) -> Result<Option<RollbackRecord>, RuntimeError> {
+        match self {
+            Self::Ram(resource) => resource.recover_pending(),
+            Self::Concurrency(resource) => resource.recover_pending(),
+        }
+    }
 }
 
 /// Fully materialized controller produced by [`OperatorConfig`].

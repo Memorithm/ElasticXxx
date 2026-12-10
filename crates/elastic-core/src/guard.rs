@@ -77,9 +77,9 @@ impl fmt::Display for GuardScope {
 
 /// Stable source of three-valued facts used to evaluate guards.
 ///
-/// Missing evidence must be returned as [`TruthValue::Unknown`]. BE5 will add
-/// runtime snapshots that implement this contract; BE4 intentionally keeps the
-/// semantics independent from observation acquisition.
+/// Missing evidence must be returned as [`TruthValue::Unknown`]. Runtime fact
+/// snapshots (`elastic-runtime::fact_derivation`) implement this contract;
+/// this crate keeps the semantics independent from observation acquisition.
 pub trait GuardFactSource {
     /// Return the current truth value for one stable predicate key.
     fn truth(&self, key: &PredicateKey) -> TruthValue;
