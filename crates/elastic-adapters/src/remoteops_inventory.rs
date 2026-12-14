@@ -7,6 +7,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
+pub mod coordinated;
+
 /// Schema version emitted by remoteops-sandbox host resource inventory v2.
 pub const REMOTEOPS_HOST_RESOURCE_INVENTORY_SCHEMA_V2: u32 = 2;
 
@@ -219,6 +221,20 @@ impl RemoteOpsMemoryPressureWireV1 {
         &self,
         demand_kib: std::num::NonZeroU64,
     ) -> Result<StrictMemoryScreenV1, &'static str> {
+        let margin = self.validated_margin()?;
+        if self.mem_available_kib < demand_kib.get() {
+            return Ok(StrictMemoryScreenV1::InsufficientPhysicalMemory);
+        }
+        Ok(match margin {
+            None => StrictMemoryScreenV1::StrictLimitUnavailable,
+            Some(value) if value < i128::from(demand_kib.get()) => {
+                StrictMemoryScreenV1::InsufficientCommitHeadroom
+            }
+            Some(_) => StrictMemoryScreenV1::RequiresLiveRevalidation,
+        })
+    }
+
+    fn validated_margin(&self) -> Result<Option<i128>, &'static str> {
         if self.schema != "remoteops.memory-pressure/v1"
             || self.trust != "unsigned_observation"
             || self.admission_authorized
@@ -237,16 +253,7 @@ impl RemoteOpsMemoryPressureWireV1 {
         {
             return Err("inconsistent memory pressure counters");
         }
-        if self.mem_available_kib < demand_kib.get() {
-            return Ok(StrictMemoryScreenV1::InsufficientPhysicalMemory);
-        }
-        Ok(match margin {
-            None => StrictMemoryScreenV1::StrictLimitUnavailable,
-            Some(value) if value < i128::from(demand_kib.get()) => {
-                StrictMemoryScreenV1::InsufficientCommitHeadroom
-            }
-            Some(_) => StrictMemoryScreenV1::RequiresLiveRevalidation,
-        })
+        Ok(margin)
     }
 }
 
@@ -255,7 +262,7 @@ mod memory_pressure_tests {
     use super::{RemoteOpsMemoryPressureWireV1, StrictMemoryScreenV1::*};
     use std::num::NonZeroU64;
 
-    const SAMPLE: &str = r#"{"schema":"remoteops.memory-pressure/v1","trust":"unsigned_observation","admission_authorized":false,"mem_total_kib":134000000,"mem_available_kib":78450076,"swap_total_kib":137250804,"swap_free_kib":98192748,"commit_limit_kib":201101912,"committed_as_kib":197737424,"overcommit_mode":2,"strict_commit_headroom_kib":3364488}"#;
+    pub(super) const SAMPLE: &str = r#"{"schema":"remoteops.memory-pressure/v1","trust":"unsigned_observation","admission_authorized":false,"mem_total_kib":134000000,"mem_available_kib":78450076,"swap_total_kib":137250804,"swap_free_kib":98192748,"commit_limit_kib":201101912,"committed_as_kib":197737424,"overcommit_mode":2,"strict_commit_headroom_kib":3364488}"#;
 
     fn screen(json: &str, kib: u64) -> Result<super::StrictMemoryScreenV1, &'static str> {
         serde_json::from_str::<RemoteOpsMemoryPressureWireV1>(json)
