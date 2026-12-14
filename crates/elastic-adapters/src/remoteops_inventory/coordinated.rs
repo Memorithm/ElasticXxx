@@ -6,6 +6,8 @@
 //! The caller owns measurement provenance, effective cgroup headroom and
 //! live revalidation immediately before any separately authorized action.
 
+pub mod fleet;
+
 use super::RemoteOpsMemoryPressureWireV1;
 use std::num::NonZeroU64;
 use std::sync::Mutex;
