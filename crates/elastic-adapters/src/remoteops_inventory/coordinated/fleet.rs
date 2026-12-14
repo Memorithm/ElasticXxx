@@ -364,4 +364,87 @@ mod tests {
             assert_eq!(f.remaining_copies(host, n(32), n(144)), Ok(2));
         }
     }
+
+    // ERM-09. Reconstruct both balances from the live candidates, independently
+    // of ordering, including a candidate carried over from the previous wave.
+    #[test]
+    fn mixed_contention_preserves_both_balances_across_128_waves() {
+        let f = pair();
+        let hosts = ["node-a", "node-b"];
+        let mut live = Vec::new();
+        let mut accepted = 0;
+        for wave in 0..128 {
+            let results = thread::scope(|ctx| {
+                // Start with selection locked so a fast worker cannot finish
+                // before all contenders have been spawned.
+                let gate = f.selection.lock().unwrap();
+                let mut workers = Vec::new();
+                for worker in 0..16 {
+                    let i = worker + wave;
+                    let (ram, commit) =
+                        [(1, 200), (40, 1), (12, 72), (8, 24), (65, 1), (1, 289)][i % 6];
+                    let eligible = match (worker + wave / 3) % 4 {
+                        0 => &hosts[..1],
+                        1 => &hosts[1..],
+                        _ => &hosts[..],
+                    };
+                    let fleet = &f;
+                    workers.push(ctx.spawn(move || {
+                        (
+                            eligible,
+                            ram,
+                            commit,
+                            fleet.try_plan(eligible, n(ram), n(commit)),
+                        )
+                    }));
+                }
+                drop(gate);
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let mut denied = Vec::new();
+            for (eligible, ram, commit, result) in results {
+                match result {
+                    Ok(candidate) => {
+                        assert!(eligible.contains(&candidate.host()));
+                        live.push((candidate, ram, commit));
+                        accepted += 1;
+                    }
+                    Err(Error::NoEligibleHost) => denied.push((eligible, ram, commit)),
+                    Err(e) => panic!("unexpected failure in wave {wave}: {e:?}"),
+                }
+            }
+            // No releases during the wave. A rejected request must still be
+            // impossible on every compatible host once the wave completes.
+            for host in hosts {
+                let (mut ram, mut commit) = (64_u64, 288_u64);
+                for (candidate, r, c) in &live {
+                    if candidate.host() == host {
+                        ram = ram.checked_sub(*r).expect("physical oversubscription");
+                        commit = commit.checked_sub(*c).expect("commit oversubscription");
+                    }
+                }
+                let actual = f.hosts[host].remaining.lock().unwrap();
+                assert_eq!((actual.physical, actual.commit), (ram, commit));
+                for (eligible, r, c) in &denied {
+                    assert!(!eligible.contains(&host) || *r > ram || *c > commit);
+                }
+            }
+            assert!(!live.is_empty() && !denied.is_empty());
+            // Retain a different candidate, returning the others immediately.
+            live.reverse();
+            live.truncate(1);
+        }
+        drop(live);
+        for host in hosts {
+            let budget = f.hosts[host].remaining.lock().unwrap();
+            assert_eq!((budget.physical, budget.commit), (64, 288));
+        }
+        eprintln!(
+            "ERM-09 synthetic: {accepted} candidates, {} rejections",
+            2048 - accepted
+        );
+    }
 }

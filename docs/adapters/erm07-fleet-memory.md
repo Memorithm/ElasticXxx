@@ -25,3 +25,21 @@ cargo +1.89.0 test --locked -p memorithm-elastic-adapters --lib remoteops_invent
 ```
 
 Actual runner observations remain in the private control plane. Separate processes, hidden cgroup ancestors, overlapping rounds, uncoordinated allocators and changes between observation and execution are outside this model.
+
+## ERM-09 · Mixed contention replay
+
+Run the synthetic planning test with Rust 1.89 from the repository root.
+
+```sh
+cargo +1.89.0 test --locked -p memorithm-elastic-adapters --lib mixed_contention -- --nocapture
+```
+
+The test issues 128 waves of 16 requests against the same two synthetic hosts.
+The eligible set varies between one and both hosts. Requests include
+RAM-heavy, commit-heavy and oversized pairs. One candidate survives each
+wave. After each batch the test independently subtracts all live estimates
+from each initial budget, checks both counters and verifies that every
+rejection still lacks room on all eligible hosts. Both counters must recover
+exactly after the final release. The number of successful requests depends
+on thread order and is diagnostic only. This exercises the planner within
+one process. No job is dispatched and the requested memory is never allocated.
