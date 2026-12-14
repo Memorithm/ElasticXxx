@@ -34,3 +34,17 @@ must fit again. No host memory is reserved by the test.
 ```sh
 cargo +1.89.0 test --locked -p memorithm-elastic-adapters remoteops_inventory
 ```
+
+## Contention regression
+
+The mixed test replays the same counters with shared reserves leaving
+8 GiB of physical budget and 3 GiB of commit. Thirty-two threads submit
+different estimates in each of 1,024 cycles. All holds coexist at a barrier
+while independent counters check both bounds. After release the entire
+budget must fit in one hold. Winner counts depend on thread scheduling.
+This tests 32,768 simulated requests within one process and establishes
+no host-level capacity, throughput or cross-process guarantee.
+
+```sh
+cargo +1.89.0 test --locked -p memorithm-elastic-adapters --lib mixed_demands_never_overdraw -- --nocapture
+```

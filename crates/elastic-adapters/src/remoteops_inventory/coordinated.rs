@@ -273,3 +273,6 @@ mod tests {
         let _full = r.try_hold(n(s.mem_available_kib), n(3364488)).unwrap();
     }
 }
+
+#[cfg(test)]
+mod contention;
