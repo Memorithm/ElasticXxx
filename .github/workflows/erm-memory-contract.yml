@@ -1,0 +1,47 @@
+name: ERM memory contract
+on:
+  pull_request:
+    paths:
+      - 'crates/elastic-adapters/src/remoteops_inventory.rs'
+      - 'crates/elastic-adapters/src/remoteops_inventory/**'
+      - '.github/workflows/erm-memory-contract.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: erm-memory-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the reviewed commit
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.89.0
+          components: rustfmt, clippy
+      - name: Format and check coordinated memory accounting
+        run: |
+          set -euo pipefail
+          cargo +1.89.0 fmt --all -- --check
+          cargo +1.89.0 test --locked -p memorithm-elastic-adapters --lib remoteops_inventory
+      - name: Check workspace
+        run: cargo +1.89.0 clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo +1.89.0 test --locked --workspace
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +1.89.0 doc --locked --workspace --no-deps
